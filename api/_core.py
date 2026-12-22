@@ -15,8 +15,10 @@ Serverless changes three things:
 Standard library only — no requirements.txt needed. The email rendering is shared with
 the local version (see _mailcore.py).
 
-There is no login: the page is open to anyone who has its address, but each visitor's data
-stays in their own browser, so nobody can see your queue or send with your Gmail account.
+There is no login: the page is open to anyone who has its address. Each visitor's data stays in
+their own browser, so nobody sees your queue. GMAIL_ADDRESS / GMAIL_APP_PASSWORD set in Vercel are a
+fallback for every visitor, though: while they are set, anyone with the address can send from that
+Gmail.
 """
 
 import base64

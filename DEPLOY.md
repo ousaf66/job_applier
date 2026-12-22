@@ -38,8 +38,11 @@ the server. So:
 - Use the **same browser** to come back to your queue. Another browser or device starts empty.
 - **Clearing this site's browser data erases it** (queue, resume, password). Your emails and cover
   letter come back by themselves from `api/assets/`; the resume and app password you re-enter.
-- Anyone else who opens the address gets their own empty app. They can't see your data or send
-  with your Gmail.
+- Anyone else who opens the address gets their own empty app and can't see your data. **But** if
+  `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` are set in Vercel (Settings → Environment Variables), every
+  visitor's app uses them, so anyone with the address can send from that Gmail. To close that, delete
+  both there, redeploy, and type the app password on the Setup tab instead (it then stays in your
+  browser only).
 - Earlier versions used a Redis database (Upstash / Redis Cloud). The free Redis Cloud one was
   deleted for inactivity in December 2026, which is why the app stopped using a database. Any
   `REDIS_URL` / `KV_*` settings left in Vercel are ignored and can be deleted.
