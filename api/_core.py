@@ -180,10 +180,22 @@ def get_templates():
 
 
 def get_covers():
+    """Built-in cover letters (api/assets/covers) are offered once each: a browser that already has
+    data still gets one added later, and one you delete stays deleted."""
     docs = kv_get_json("covers")
+    seeds = _seed_docs("covers")
     if docs is None:
-        docs = _seed_docs("covers")
+        docs, offered = {}, []
+    else:
+        offered = kv_get_json("covers_offered")
+        if offered is None:                 # data from before this list: only standard.json existed
+            offered = ["standard.json"]
+    new = [cid for cid in seeds if cid not in offered]
+    if new or kv("GET", "covers_offered") is None:
+        for cid in new:
+            docs.setdefault(cid, seeds[cid])
         kv_set_json("covers", docs)
+        kv_set_json("covers_offered", sorted(set(offered) | set(seeds)))
     return docs
 
 
