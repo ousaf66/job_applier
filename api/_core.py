@@ -132,17 +132,47 @@ def _read_reply(f):
 
 
 def _connect(url):
+    """Open the connection, saying which step failed and against which server (never the
+    password), so "could not reach storage" tells you whether the database is gone, refusing
+    connections, or rejecting the login."""
     u = urlparse(url)
     host, port = u.hostname, u.port or 6379
-    sock = socket.create_connection((host, port), timeout=15)
-    if u.scheme == "rediss":
-        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-    f = sock.makefile("rwb")
-    if u.password:
-        user = [unquote(u.username)] if u.username else []
-        f.write(_encode(["AUTH"] + user + [unquote(u.password)]))
-        f.flush()
-        _read_reply(f)
+    where = "%s:%s" % (host, port)
+    try:
+        addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ConnectionError("could not look up %s (%s) — the Redis database may have been deleted" % (where, exc))
+    # IPv4 first: serverless functions usually have no IPv6 route out.
+    addrs.sort(key=lambda a: a[0] != socket.AF_INET)
+    sock, errors = None, []
+    for family, kind, proto, _name, addr in addrs:
+        s = socket.socket(family, kind, proto)
+        s.settimeout(15)
+        try:
+            s.connect(addr)
+            sock = s
+            break
+        except OSError as exc:
+            s.close()
+            errors.append("%s: %s" % (addr[0], exc))
+    if sock is None:
+        raise ConnectionError("could not connect to %s (%s) — the Redis database may be paused or deleted"
+                              % (where, "; ".join(errors) or "no addresses"))
+    try:
+        if u.scheme == "rediss":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        f = sock.makefile("rwb")
+        if u.password:
+            user = [unquote(u.username)] if u.username else []
+            f.write(_encode(["AUTH"] + user + [unquote(u.password)]))
+            f.flush()
+            _read_reply(f)
+    except Abort as exc:
+        sock.close()
+        raise Abort("%s rejected the login: %s" % (where, exc))
+    except (OSError, ValueError) as exc:
+        sock.close()
+        raise ConnectionError("connected to %s but the handshake failed (%s)" % (where, exc))
     return sock, f
 
 
