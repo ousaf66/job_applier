@@ -2,7 +2,8 @@
 The one serverless function behind the whole online app.
 
 The page calls /api/app?r=<route> (for example /api/app?r=template/preview), so there is
-no URL rewriting to get wrong. Every route returns JSON, except the two PDF ones. There is no login.
+no URL rewriting to get wrong. Every route returns JSON, except the two PDF ones. There is no login and no database: the
+page posts its data (_store, kept in its browser) with every call and saves the copy that comes back.
 """
 
 import json
@@ -55,18 +56,25 @@ class handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         route = query.pop("r", "").strip("/")
-        fn = ROUTES.get((self.command, route))
+        # The page posts every call so it can carry its data (_store); a read says so in X-Method,
+        # because some routes ("cover", "template") are a read as GET and a save as POST.
+        method = "GET" if self.headers.get("X-Method", "").upper() == "GET" else self.command
+        fn = ROUTES.get((method, route))
         if fn is None:
             return self._reply({"error": "not found"}, 404)
         try:
-            if self.command == "GET":
-                payload = query
-            else:
+            body = {}
+            if self.command == "POST":
                 length = int(self.headers.get("Content-Length") or 0)
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                body = json.loads(self.rfile.read(length) or b"{}")
+            store = core.use_store(body.pop("_store", None))
+            before = json.dumps(store, sort_keys=True)
+            payload = dict(query, **body)
             result = fn(payload)
             if isinstance(result, tuple):
                 return self._reply(result[0], 200, result[1])
+            if json.dumps(store, sort_keys=True) != before:
+                result = dict(result, _store=store)      # the page saves this as its new data
             self._reply(result)
         except Abort as exc:
             self._reply({"error": str(exc)}, 400)

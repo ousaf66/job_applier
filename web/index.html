@@ -327,23 +327,52 @@ let pvTimer = null, pdfUrl = "", savedRange = null, LOGRANGE = "all";
 let RDRAFT = null, resumeUrl = "";  // the open resume, with unsaved edits
 const PVMODE = { email: "html", cover: "page" };
 
+// Online there is no database: this browser keeps all your data (queue, emails, cover letters,
+// resumes, settings, sent log) and posts it with every call; the server sends back changes.
+const STORE_KEY = "jm_store";
+let STORE = {};
+if (ONLINE) {
+  try { STORE = JSON.parse(localStorage.getItem(STORE_KEY) || "{}") || {}; } catch (e) { STORE = {}; }
+}
+function keepStore(store) {
+  STORE = store;
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); }
+  catch (e) { toast("Could not save in this browser: " + e.message); }
+}
+// One call at a time, so each call carries the data the previous one left.
+let callChain = Promise.resolve();
+function oneAtATime(fn) {
+  if (!ONLINE) return fn();            // the local app keeps its data on disk: no need to queue
+  const run = callChain.then(fn, fn);
+  callChain = run.catch(() => {});
+  return run;
+}
 async function request(path, body) {
   const opts = { headers: { "X-Token": TOK, "Content-Type": "application/json" } };
-  if (body !== undefined) { opts.method = "POST"; opts.body = JSON.stringify(body); }
+  if (ONLINE) {                       // always a POST, to carry the data; a read says so
+    opts.method = "POST"; opts.body = JSON.stringify(Object.assign({}, body || {}, { _store: STORE }));
+    if (body === undefined) opts.headers["X-Method"] = "GET";
+  }
+  else if (body !== undefined) { opts.method = "POST"; opts.body = JSON.stringify(body); }
   const r = await fetch(route(path), opts);
   if (r.status === 403) { denied(); throw new Error("Please log in"); }
   return r;
 }
-async function api(path, body) {
-  const r = await request(path, body);
-  const j = await r.json().catch(() => ({ error: "bad response" }));
-  if (j.error) throw new Error(j.error);
-  return j;
+function api(path, body) {
+  return oneAtATime(async () => {
+    const r = await request(path, body);
+    const j = await r.json().catch(() => ({ error: "bad response" }));
+    if (j._store) { keepStore(j._store); delete j._store; }
+    if (j.error) throw new Error(j.error);
+    return j;
+  });
 }
-async function apiBlob(path, body) {
-  const r = await request(path, body);
-  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || "HTTP " + r.status); }
-  return r.blob();
+function apiBlob(path, body) {
+  return oneAtATime(async () => {
+    const r = await request(path, body);
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || "HTTP " + r.status); }
+    return r.blob();
+  });
 }
 function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.classList.add("show");
@@ -1170,7 +1199,7 @@ function renderSetup() {
   SETUP_FIELDS.forEach((k) => ($("c_" + k).value = c[k] || ""));
   $("c_app_password").placeholder = c.has_password ? "•••••••••••••••• saved" : "not set yet";
   $("c_app_password").value = "";
-  if (ONLINE) $("setupWhere").textContent = "Saved in your online database. The app password is never sent back to this page once saved.";
+  if (ONLINE) $("setupWhere").textContent = "Saved in this browser only, not on any server. Use the same browser to come back to your queue; clearing this site's browser data erases it.";
   let note = "";
   if (!c.has_password)
     note += '<div class="note bad"><b>No app password yet.</b> This is the one thing blocking every ' +

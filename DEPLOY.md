@@ -3,7 +3,7 @@
 The online version is the same app as the one on your Mac — Queue with tick boxes, Email,
 Cover letter, Resume, Sent log, Setup — and every email goes out with your **resume and
 cover letter attached as PDFs**. It runs as one Python function (`api/app.py`) plus the
-page in `public/`, with an Upstash Redis database for your data. Nothing else.
+page in `public/`. There is **no database**: your data lives in your own browser. Nothing else.
 
 ---
 
@@ -18,43 +18,42 @@ git commit -m "Online version: covers, resumes, per-row picks, select-to-send"
 git push -u origin main
 ```
 
-Keep the repo **private** — `jobs.csv` and the seed files hold your queue and details.
+`jobs.csv` and resumes are git-ignored, and the seed queue (`api/assets/jobs.seed.csv`) is empty,
+so the repo holds no addresses from your queue.
 `config.json` (your Gmail app password) is excluded by `.gitignore` and `.vercelignore`
 and never leaves this Mac.
 
 ## 2. Import it into Vercel
 
 vercel.com → **Add New → Project → Import** `job_applier`. Take every default and deploy.
-The first deploy shows an error page — expected, until steps 3 and 4 are done.
+That's all: every push to `main` redeploys. No database, no environment variables.
 
-## 3. Add the database
+## 3. Where your data lives
 
-In the project: **Storage → Create Database →** any Redis (Upstash for Redis, or Redis — the 30 MB
-free plan is plenty) **→ Connect to Project**, leaving the prefix empty. That adds the connection
-settings itself: `KV_REST_API_URL` + `KV_REST_API_TOKEN` (Upstash) or `REDIS_URL` (Redis). The app
-understands both. If the page says "No storage connected", it lists the setting names it can see.
+The page keeps everything — queue, emails, cover letters, resumes, settings (including the Gmail
+app password) and the sent log — in **this browser's storage** for the site. It posts that data
+with each request; the function works on it and sends the changes back, and nothing is stored on
+the server. So:
 
-## 4. Redeploy
+- Use the **same browser** to come back to your queue. Another browser or device starts empty.
+- **Clearing this site's browser data erases it** (queue, resume, password). Your emails and cover
+  letter come back by themselves from `api/assets/`; the resume and app password you re-enter.
+- Anyone else who opens the address gets their own empty app. They can't see your data or send
+  with your Gmail.
+- Earlier versions used a Redis database (Upstash / Redis Cloud). The free Redis Cloud one was
+  deleted for inactivity in December 2026, which is why the app stopped using a database. Any
+  `REDIS_URL` / `KV_*` settings left in Vercel are ignored and can be deleted.
 
-Nothing to add: the Gmail address and app password are typed into the **Setup** tab and saved
-in the database. (`GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` in Vercel still work as a fallback until
-you save your own on the Setup tab. `UI_PASSWORD` and `SESSION_SECRET` are no longer used — delete
-them.) After connecting Redis: **Deployments → ⋯ → Redeploy**.
-
-## 5. First run — in this order
-
-There is no login: **anyone who has your `*.vercel.app` address can use the page** — send email
-from your Gmail, replace your saved Gmail settings, and see your resume, phone number and queue.
-Keep the address to yourself.
+## 4. First run — in this order
 
 1. **Setup** — type your name, **Gmail address and Google app password**, phone, LinkedIn,
-   GitHub. Save. (The password is never shown again; leave it blank later to keep it.)
+   GitHub. Save. (The password box stays blank after saving; leave it blank later to keep it.)
 2. **Resume** — **+ Add resume**, pick your PDF (up to 700 KB), Save. It becomes the Default.
 3. **Cover letter** — open **Standard cover letter**, check the preview, press **Make
    default** so it's attached to every email. (Skip this to send without one.)
 4. **Email** — your three emails are already there: two for rows *with* a company name, one
    for rows *without*. Edit them if you like.
-5. **Queue** — your queue is already there. **Send yourself a test first:** add a row with
+5. **Queue** — starts empty: **+ Add company** for each application. **Send yourself a test first:** add a row with
    your own Gmail address, tick only that row, press **Send 1 selected**, and check the
    email arrives with both PDFs and that they open.
 6. Then tick the real rows and send.
@@ -71,11 +70,10 @@ Keep the address to yourself.
 
 ## Your data
 
-Everything you change online — queue, emails, covers, resumes, settings, sent log — lives in
-Redis, **not** in the repo. The files in `api/assets/` (`jobs.seed.csv`, `templates/`,
-`covers/`) are only the starting data, copied in on the very first request. Changing them
-later does nothing to an app that's already running. The local app and the online app have
-**separate** data; they don't sync.
+Everything you change online lives in your browser (see step 3), **not** in the repo. The files in
+`api/assets/` (`jobs.seed.csv`, `templates/`, `covers/`) are only the starting data, copied in the
+first time a browser opens the app. Changing them later does nothing to a browser that already has
+data. The local app and the online app have **separate** data; they don't sync.
 
 ## Changing the code later
 
@@ -107,8 +105,9 @@ with them. Applications then arrive from that domain, with your Gmail as the rep
 
 ## Limits worth knowing
 
-- Resume PDFs are capped at 700 KB each (Upstash's request limit). Yours is about 146 KB.
+- Resume PDFs are capped at 700 KB each, because every request carries your data and Vercel
+  caps a request at 4.5 MB. Yours is about 150 KB. Keep to three or four resumes at most.
 - Hobby-plan functions run up to 60 seconds; one email takes a few seconds.
 - Gmail allows roughly 500 messages a day; 25–30, spaced out, is the safe pace. The page
   sends at most 25 per press.
-- Upstash's free tier is far more than this app will ever use.
+- Browsers give a site about 5 MB of storage, which holds a few resumes plus a long queue.

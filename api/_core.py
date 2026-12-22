@@ -3,22 +3,20 @@ Core of the Vercel deployment — the same app as the local web UI, without a di
 
 Serverless changes three things:
 
-  1. There is no disk. The queue, emails, cover letters, resumes, settings and sent log
-     live in Redis (Upstash, added through the Vercel dashboard) and are reached over its
-     REST API, so there is no database driver to install.
+  1. There is no disk and no database. The queue, emails, cover letters, resumes, settings
+     and sent log live in the visitor's own browser; the page posts them with each request
+     and saves what comes back (see "storage" below).
   2. There is no long-running process. A function that slept 45 seconds between emails
      would be killed, so /api/send sends exactly ONE email per request and the browser
      paces the batch. Keep the tab open while sending.
-  3. There are no secrets on disk. Everything you save lives in Redis.
-
-Storage is any Redis: Upstash over its REST API (KV_REST_API_URL / KV_REST_API_TOKEN), or a
-plain Redis connection string (REDIS_URL, as Redis Cloud gives you), spoken directly.
+  3. There are no secrets on the server. The Gmail app password is kept in your browser and
+     passed through only to log in to Gmail.
 
 Standard library only — no requirements.txt needed. The email rendering is shared with
 the local version (see _mailcore.py).
 
-There is no login: the page is open to anyone who has its address. The Gmail address and app
-password are saved from the Setup tab (in Redis) and are never sent back to the page.
+There is no login: the page is open to anyone who has its address, but each visitor's data
+stays in their own browser, so nobody can see your queue or send with your Gmail account.
 """
 
 import base64
@@ -28,14 +26,13 @@ import json
 import os
 import re
 import smtplib
-import socket
 import ssl
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 import _cover_pdf as cover_pdf
 from _mailcore import (EMAIL_RE, PLACEHOLDERS, check, cover_filename, email_html, html_to_text, label,
@@ -45,7 +42,7 @@ ASSETS = Path(__file__).resolve().parent / "assets"
 JOB_FIELDS = ["company", "role", "contact_name", "email", "template", "cover", "resume",
               "source", "job_url", "location", "notes", "status", "sent_at"]
 CONFIG_FIELDS = ["sender_name", "reply_to", "phone", "linkedin", "github", "portfolio"]
-MAX_RESUME_BYTES = 700 * 1024          # Upstash caps a request at about 1 MB, base64 included
+MAX_RESUME_BYTES = 700 * 1024          # every request carries the resume, so keep it small
 GENERAL_TEMPLATE = "general.json"
 DEFAULT_TEMPLATE = "application.json"
 
@@ -55,170 +52,44 @@ class Abort(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# storage — Upstash Redis over REST
+# storage — kept in the visitor's own browser
 # --------------------------------------------------------------------------- #
+#
+# There is no database. The page keeps everything (queue, emails, cover letters, resumes,
+# settings, sent log) in its browser storage as a flat key -> string map and posts that map
+# with every request. The function works on it like a tiny Redis and the page saves the map
+# that comes back. Nothing is stored on the server, so there is nothing that can expire, and
+# each visitor only ever sees and sends with their own data.
 
-def _kv_credentials():
-    """The Upstash connection Vercel adds. It is usually KV_REST_API_URL / KV_REST_API_TOKEN, but
-    the integration lets you add a prefix (STORAGE_REST_API_URL, MYAPP_KV_REST_API_URL …), so any
-    *REST_API_URL with a matching *REST_API_TOKEN (not the read-only one) is accepted too."""
-    env = os.environ
-    url = env.get("KV_REST_API_URL") or env.get("UPSTASH_REDIS_REST_URL")
-    token = env.get("KV_REST_API_TOKEN") or env.get("UPSTASH_REDIS_REST_TOKEN")
-    if not (url and token):
-        for name in sorted(env):
-            for ending in ("REST_API_URL", "REDIS_REST_URL"):
-                if name.endswith(ending) and env[name].startswith("http"):
-                    stem = name[:-len("URL")]
-                    if env.get(stem + "TOKEN"):
-                        url, token = env[name], env[stem + "TOKEN"]
-    return (url or "").rstrip("/"), token or ""
+_request = threading.local()
 
 
-def _redis_url():
-    """A redis:// or rediss:// connection string, as Redis Cloud / Vercel's Redis add (REDIS_URL)."""
-    env = os.environ
-    for name in ["REDIS_URL"] + sorted(n for n in env if n.endswith("REDIS_URL")):
-        if env.get(name, "").startswith(("redis://", "rediss://")):
-            return env[name]
-    return ""
+def use_store(store):
+    """Point storage at this request's map (from the page). Returns the map, edited in place."""
+    if not isinstance(store, dict):
+        store = {}
+    _request.store = {str(k): v for k, v in store.items() if isinstance(v, str)}
+    return _request.store
 
 
-def no_storage_message():
-    seen = sorted(n for n in os.environ if any(w in n.upper() for w in ("REST", "KV_", "REDIS", "UPSTASH", "STORAGE")))
-    return ("No storage connected. In the Vercel dashboard open Storage, connect the Upstash Redis "
-            "database to this project, then redeploy. Redis-related settings this deployment can see "
-            "(names only): " + (", ".join(seen) or "none") + ".")
-
-
-def storage_ready():
-    url, token = _kv_credentials()
-    return bool(url and token) or bool(_redis_url())
-
-
-# --- Redis over a plain TCP connection (RESP), for REDIS_URL -------------------------------- #
-
-_conn = None            # kept between requests while the function instance stays warm
-
-
-def _encode(command):
-    parts = [str(c).encode("utf-8") for c in command]
-    return b"*%d\r\n" % len(parts) + b"".join(b"$%d\r\n%s\r\n" % (len(x), x) for x in parts)
-
-
-def _read_reply(f):
-    line = f.readline()
-    if not line:
-        raise ConnectionError("the storage server closed the connection")
-    kind, rest = line[:1], line[1:].rstrip(b"\r\n")
-    if kind == b"+":
-        return rest.decode()
-    if kind == b"-":
-        raise Abort("Storage error: %s" % rest.decode("utf-8", "replace"))
-    if kind == b":":
-        return int(rest)
-    if kind == b"$":
-        size = int(rest)
-        if size < 0:
-            return None
-        data = f.read(size + 2)
-        if len(data) != size + 2:
-            raise ConnectionError("the storage server cut the reply short")
-        return data[:-2].decode("utf-8")
-    if kind == b"*":
-        size = int(rest)
-        return None if size < 0 else [_read_reply(f) for _ in range(size)]
-    raise ConnectionError("unexpected reply from storage")
-
-
-def _connect(url):
-    """Open the connection, saying which step failed and against which server (never the
-    password), so "could not reach storage" tells you whether the database is gone, refusing
-    connections, or rejecting the login."""
-    u = urlparse(url)
-    host, port = u.hostname, u.port or 6379
-    where = "%s:%s" % (host, port)
-    try:
-        addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ConnectionError("could not look up %s (%s) — the Redis database may have been deleted" % (where, exc))
-    # IPv4 first: serverless functions usually have no IPv6 route out.
-    addrs.sort(key=lambda a: a[0] != socket.AF_INET)
-    sock, errors = None, []
-    for family, kind, proto, _name, addr in addrs:
-        s = socket.socket(family, kind, proto)
-        s.settimeout(15)
-        try:
-            s.connect(addr)
-            sock = s
-            break
-        except OSError as exc:
-            s.close()
-            errors.append("%s: %s" % (addr[0], exc))
-    if sock is None:
-        raise ConnectionError("could not connect to %s (%s) — the Redis database may be paused or deleted"
-                              % (where, "; ".join(errors) or "no addresses"))
-    try:
-        if u.scheme == "rediss":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-        f = sock.makefile("rwb")
-        if u.password:
-            user = [unquote(u.username)] if u.username else []
-            f.write(_encode(["AUTH"] + user + [unquote(u.password)]))
-            f.flush()
-            _read_reply(f)
-    except Abort as exc:
-        sock.close()
-        raise Abort("%s rejected the login: %s" % (where, exc))
-    except (OSError, ValueError) as exc:
-        sock.close()
-        raise ConnectionError("connected to %s but the handshake failed (%s)" % (where, exc))
-    return sock, f
-
-
-def _kv_tcp(url, command):
-    global _conn
-    for attempt in (1, 2):                 # a warm connection may have gone stale: reconnect once
-        try:
-            if _conn is None:
-                _conn = _connect(url)
-            f = _conn[1]
-            f.write(_encode(command))
-            f.flush()
-            return _read_reply(f)
-        except Abort:
-            raise
-        except (OSError, ValueError, ConnectionError) as exc:
-            try:
-                _conn[0].close()
-            except Exception:
-                pass
-            _conn = None
-            if attempt == 2:
-                raise Abort("Could not reach storage: %s" % exc)
+def current_store():
+    store = getattr(_request, "store", None)
+    if store is None:
+        raise Abort("This page is out of date — reload it.")
+    return store
 
 
 def kv(*command):
-    url, token = _kv_credentials()
-    if not url or not token:
-        if _redis_url():
-            return _kv_tcp(_redis_url(), command)
-        raise Abort(no_storage_message())
-    request = urllib.request.Request(
-        url,
-        data=json.dumps([str(c) for c in command]).encode("utf-8"),
-        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            body = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raise Abort("Storage rejected the request (HTTP %d). Check the Upstash integration." % exc.code)
-    except OSError as exc:
-        raise Abort("Could not reach storage: %s" % exc)
-    if isinstance(body, dict) and body.get("error"):
-        raise Abort("Storage error: %s" % body["error"])
-    return body.get("result") if isinstance(body, dict) else None
+    store = current_store()
+    op, key = command[0].upper(), str(command[1])
+    if op == "GET":
+        return store.get(key)
+    if op == "SET":
+        store[key] = str(command[2])
+        return "OK"
+    if op == "DEL":
+        return 1 if store.pop(key, None) is not None else 0
+    raise Abort("Unsupported storage command: %s" % op)
 
 
 def kv_get_json(key, default=None):
@@ -640,8 +511,6 @@ def config_state(stored, resumes):
 
 
 def state(_payload=None):
-    if not storage_ready():
-        raise Abort(no_storage_message())
     stored = get_config()
     rows, tpls, covers, resumes, log = get_jobs(), get_templates(), get_covers(), get_resumes(), get_log()
     seen = sent_pairs(log)
