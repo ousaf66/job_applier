@@ -171,32 +171,33 @@ def put_jobs(rows):
 # emails, cover letters, resumes, settings
 # --------------------------------------------------------------------------- #
 
-def get_templates():
-    docs = kv_get_json("templates")
-    if docs is None:
-        docs = _seed_docs("templates")
-        kv_set_json("templates", docs)
-    return docs
-
-
-def get_covers():
-    """Built-in cover letters (api/assets/covers) are offered once each: a browser that already has
-    data still gets one added later, and one you delete stays deleted."""
-    docs = kv_get_json("covers")
-    seeds = _seed_docs("covers")
+def _with_builtins(key, folder, earlier):
+    """The stored docs under key, plus the built-in ones in api/assets/<folder>. Each built-in is
+    offered once: a browser that already has data still gets one added later, and one you delete
+    stays deleted. earlier = the built-ins that existed before this was tracked."""
+    docs = kv_get_json(key)
+    seeds = _seed_docs(folder)
     if docs is None:
         docs, offered = {}, []
     else:
-        offered = kv_get_json("covers_offered")
-        if offered is None:                 # data from before this list: only standard.json existed
-            offered = ["standard.json"]
-    new = [cid for cid in seeds if cid not in offered]
-    if new or kv("GET", "covers_offered") is None:
-        for cid in new:
-            docs.setdefault(cid, seeds[cid])
-        kv_set_json("covers", docs)
-        kv_set_json("covers_offered", sorted(set(offered) | set(seeds)))
+        offered = kv_get_json(key + "_offered")
+        if offered is None:                 # data from before this list
+            offered = list(earlier)
+    new = [i for i in seeds if i not in offered]
+    if new or kv("GET", key + "_offered") is None:
+        for i in new:
+            docs.setdefault(i, seeds[i])
+        kv_set_json(key, docs)
+        kv_set_json(key + "_offered", sorted(set(offered) | set(seeds)))
     return docs
+
+
+def get_templates():
+    return _with_builtins("templates", "templates", ["application.json", "general.json", "short.json"])
+
+
+def get_covers():
+    return _with_builtins("covers", "covers", ["standard.json"])
 
 
 def get_resumes():
